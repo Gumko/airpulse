@@ -88,7 +88,7 @@ The standalone binary is created at `target\release\airpulse.exe`.
 | :--- | :---: | :---: | :---: |
 | **Exact RSSI, MLO, TX Retry, jitter** | ✅ | ❌ 3 bars only | ⚠️ Varies |
 | **Native taskbar widget, no explorer injection** | ✅ | ❌ | ❌ Often overlay / inject |
-| **Pure Rust single `.exe` (~549 KB)** | ✅ | — | ❌ Electron / extra runtimes |
+| **Pure Rust single `.exe` (~710 KB)** | ✅ | — | ❌ Electron / extra runtimes |
 | **Lag-cause events + DualWifi cadence** | ✅ | ❌ | ⚠️ Ping graph only |
 | **Passive BSS scan, no `WlanScan` hitch** | ✅ | ❌ | ⚠️ Often active scan |
 | **Trilingual UI (`EN` / `RU` / `ZH`)** | ✅ | OS language only | ⚠️ Rare |

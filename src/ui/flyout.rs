@@ -1143,7 +1143,7 @@ fn export_session_csv(state: &TelemetryState) -> Option<std::path::PathBuf> {
 /// strips SSID, BSSID, gateway/ISP/DNS IPs, and adapter instance serial IDs.
 pub fn build_sanitized_debug_report(state: &TelemetryState, cfg: &AppConfig) -> String {
     let mut out = String::new();
-    out.push_str("=== AirPulse v0.3.0 Sanitized Debug Report ===\n");
+    out.push_str("=== AirPulse v0.3.1 Sanitized Debug Report ===\n");
     out.push_str(&format!(
         "Health: {}/100 ({}) | Profile: {} | GamingMode: {} (Auto: {})\n",
         state.health_score,

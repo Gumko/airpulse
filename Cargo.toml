@@ -1,6 +1,6 @@
 [package]
 name = "airpulse"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Ultra-lightweight native Windows 11 Wi-Fi signal, MLO, jitter, and lag-cause monitor written in Rust"
 license = "MIT"

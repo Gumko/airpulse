@@ -2244,7 +2244,7 @@ impl FlyoutRenderer {
             }
             draw_text(
                 rt,
-                "AirPulse v0.3.0 · Pure Rust + Win32 Direct2D · MIT License",
+                "AirPulse v0.3.1 · Pure Rust + Win32 Direct2D · MIT License",
                 &self.formats.small,
                 rect(info.left + 12.0, info.bottom - 24.0, info.right - 12.0, info.bottom - 6.0),
                 theme.text_muted,
@@ -2427,7 +2427,7 @@ impl FlyoutRenderer {
         let ver_pill = rect(w - 162.0, 17.0, w - 106.0, 39.0);
         fill_rounded(rt, ver_pill, 6.0, with_alpha(theme.cyan, 0.16));
         stroke_rounded(rt, ver_pill, 6.0, with_alpha(theme.cyan, 0.45), 1.0);
-        draw_text(rt, "v0.3.0", &self.formats.small_center, ver_pill, theme.cyan);
+        draw_text(rt, "v0.3.1", &self.formats.small_center, ver_pill, theme.cyan);
 
         let close_btn = rect(w - 100.0, 16.0, w - pad, 40.0);
         let close_bg = if ui.hovered == Some(UiAction::CloseAbout) {
