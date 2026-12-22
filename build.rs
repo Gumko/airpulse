@@ -6,6 +6,11 @@ use std::path::PathBuf;
 /// as application icon resource ID 1 (`RT_GROUP_ICON` + `RT_ICON`).
 /// Works identically on both `x86_64-pc-windows-gnu` and `x86_64-pc-windows-msvc` offline.
 fn main() {
+    // Layered child windows require a Windows 8+ compatibility manifest.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_manifest::embed_manifest(embed_manifest::new_manifest("AirPulse.Widget"))
+            .expect("embed Windows compatibility manifest");
+    }
     println!("cargo:rerun-if-changed=assets/logo.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();

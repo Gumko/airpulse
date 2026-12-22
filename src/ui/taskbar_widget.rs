@@ -6,8 +6,9 @@ use crate::ui::{
 };
 use std::ffi::c_void;
 use std::mem::size_of;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
@@ -30,26 +31,31 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
     CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC,
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC,
-    SelectObject,
+    GetMonitorInfoW, HBITMAP, HDC, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    ReleaseDC, SelectObject,
 };
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, TreeScope_Descendants, UIA_AutomationIdPropertyId,
+};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
     QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW,
-    FindWindowW, GW_HWNDPREV, GWLP_USERDATA, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IDC_HAND, IsWindowVisible, LoadCursorW,
-    MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA,
-    UpdateLayeredWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY,
-    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows,
+    FindWindowExW, FindWindowW, GW_HWNDPREV, GWL_EXSTYLE, GWLP_USERDATA, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_TOP, HWND_TOPMOST,
+    IDC_HAND, IsWindow, IsWindowVisible, LoadCursorW, MA_NOACTIVATE, PostMessageW,
+    RegisterClassExW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetCursor, SetWindowLongPtrW, SetWindowPos, ShowWindow, ULW_ALPHA, UpdateLayeredWindow,
+    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCDESTROY, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSEXW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOPARENTNOTIFY,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{PCWSTR, VARIANT, w};
 
 pub const WIDGET_SPARKLINE_WIDTH_DIP: f32 = 146.0;
 const WIDGET_GAP_DIP: f32 = 4.0;
@@ -61,6 +67,9 @@ struct WidgetProcState {
 }
 
 pub struct TaskbarWidget {
+    host: HWND,
+    parent: Option<HWND>,
+    attempted_tray: Option<HWND>,
     hwnd: HWND,
     d2d_factory: ID2D1Factory,
     dc_rt: ID2D1DCRenderTarget,
@@ -70,9 +79,149 @@ pub struct TaskbarWidget {
     round_stroke: Option<ID2D1StrokeStyle>,
     desired_width_dip: f32,
     last_rect: Option<RECT>,
+    last_render_key: Option<WidgetRenderKey>,
     visible: bool,
     docked: bool,
     hovered: Arc<AtomicBool>,
+}
+
+/// RAII wrapper for the offscreen GDI surface used with `UpdateLayeredWindow`.
+struct LayeredSurface {
+    screen_dc: HDC,
+    mem_dc: HDC,
+    bitmap: HBITMAP,
+    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+}
+
+impl LayeredSurface {
+    unsafe fn create(w: i32, h: i32) -> Option<Self> {
+        let screen_dc = unsafe { GetDC(None) };
+        if screen_dc.is_invalid() {
+            return None;
+        }
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        if mem_dc.is_invalid() {
+            unsafe { ReleaseDC(None, screen_dc) };
+            return None;
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let Ok(bitmap) =
+            (unsafe { CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) })
+        else {
+            unsafe {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(None, screen_dc);
+            }
+            return None;
+        };
+
+        let old_obj = unsafe { SelectObject(mem_dc, bitmap) };
+        Some(Self {
+            screen_dc,
+            mem_dc,
+            bitmap,
+            old_obj,
+        })
+    }
+}
+
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.mem_dc, self.old_obj);
+            let _ = DeleteObject(self.bitmap);
+            let _ = DeleteDC(self.mem_dc);
+            let _ = ReleaseDC(None, self.screen_dc);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct WidgetRenderKey {
+    w: i32,
+    h: i32,
+    dpi: u32,
+    hovered: bool,
+    flyout_open: bool,
+    dark_taskbar: bool,
+    accent: [u32; 3],
+    mode: TaskbarWidgetMode,
+    language: crate::config::Language,
+    connected: bool,
+    rssi_dbm: i32,
+    signal_pct: u32,
+    health: HealthGrade,
+    line1: String,
+    line2: String,
+    spark: Vec<(Option<i32>, bool)>,
+}
+
+impl WidgetRenderKey {
+    fn capture(
+        w: i32,
+        h: i32,
+        dpi: u32,
+        hovered: bool,
+        flyout_open: bool,
+        theme: &Win11Theme,
+        cfg: &AppConfig,
+        state: &TelemetryState,
+    ) -> Self {
+        let (line1, line2) = format_widget_lines(state, cfg);
+        let spark = if cfg.widget_mode == TaskbarWidgetMode::Sparkline {
+            state
+                .ping
+                .history
+                .iter()
+                .rev()
+                .take(20)
+                .map(|sample| {
+                    (
+                        sample.gateway_ms.map(|ms| (ms * 10.0).round() as i32),
+                        sample.gw_spike,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            w,
+            h,
+            dpi,
+            hovered,
+            flyout_open,
+            dark_taskbar: theme.dark_taskbar,
+            accent: [
+                (theme.accent.r * 255.0) as u32,
+                (theme.accent.g * 255.0) as u32,
+                (theme.accent.b * 255.0) as u32,
+            ],
+            mode: cfg.widget_mode,
+            language: cfg.language,
+            connected: state.wifi.connected,
+            rssi_dbm: state.wifi.rssi_dbm,
+            signal_pct: state.wifi.signal_pct,
+            health: state.health_grade,
+            line1,
+            line2,
+            spark,
+        }
+    }
 }
 
 impl TaskbarWidget {
@@ -100,22 +249,39 @@ impl TaskbarWidget {
             tracking: false,
         }));
 
-        let hwnd = unsafe {
+        // Explorer moves its taskbar into a higher window band while Start is
+        // open. A top-level overlay cannot follow it, even with HWND_TOPMOST.
+        let attempted_tray = locate_taskbar().map(|bar| bar.hwnd);
+        let mut parent = attempted_tray;
+        let create_window = |parent: Option<HWND>| unsafe {
+            let child = parent.is_some();
             CreateWindowExW(
-                WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_LAYERED
+                    | WS_EX_NOACTIVATE
+                    | if child {
+                        WS_EX_NOPARENTNOTIFY
+                    } else {
+                        WS_EX_TOOLWINDOW | WS_EX_TOPMOST
+                    },
                 class_name,
                 w!("AirPulseWidget"),
-                WS_POPUP,
+                if child { WS_CHILD } else { WS_POPUP },
                 0,
                 0,
                 128,
                 40,
-                None,
+                parent.unwrap_or_default(),
                 None,
                 hinstance,
                 None,
-            )?
+            )
         };
+        let hwnd = create_window(parent).or_else(|err| {
+            if parent.take().is_none() {
+                return Err(err);
+            }
+            create_window(None)
+        })?;
 
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, proc_state as isize);
@@ -184,6 +350,9 @@ impl TaskbarWidget {
         let round_stroke = unsafe { d2d_factory.CreateStrokeStyle(&stroke_props, None).ok() };
 
         Ok(Self {
+            host: host_hwnd,
+            parent,
+            attempted_tray,
             hwnd,
             d2d_factory,
             dc_rt,
@@ -193,6 +362,7 @@ impl TaskbarWidget {
             round_stroke,
             desired_width_dip: WIDGET_SPARKLINE_WIDTH_DIP,
             last_rect: None,
+            last_render_key: None,
             visible: false,
             docked: false,
             hovered,
@@ -213,6 +383,7 @@ impl TaskbarWidget {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
             self.visible = false;
+            self.last_render_key = None;
         }
     }
 
@@ -220,8 +391,8 @@ impl TaskbarWidget {
     /// fullscreen/auto-hide suppression. Returns `(needs_render, fullscreen_active)`.
     pub fn sync_position(&mut self, enabled: bool, flyout_hwnd: HWND) -> (bool, bool) {
         let located = locate_taskbar();
-        let fs_active = if let Some((.., mon_rc)) = located {
-            is_fullscreen_active(self.hwnd, flyout_hwnd, mon_rc)
+        let fs_active = if let Some(bar) = located.as_ref() {
+            is_fullscreen_active(self.hwnd, flyout_hwnd, bar.monitor)
         } else {
             false
         };
@@ -233,16 +404,31 @@ impl TaskbarWidget {
             return (was_vis, fs_active);
         }
 
-        let Some((shell_tray, notify_rc, tb_rc, mon_rc)) = located else {
+        let Some(bar) = located else {
             let was_vis = self.visible;
             self.docked = false;
             self.hide();
             return (was_vis, fs_active);
         };
+        let shell_tray = bar.hwnd;
+        let notify_rc = bar.notify;
+        let window_rc = bar.window;
+        let tb_rc = bar.visible;
+        let mon_rc = bar.monitor;
 
+        // Recreate once for each new Explorer instance, including login
+        // when the app can start before Shell_TrayWnd exists.
+        if self.attempted_tray != Some(shell_tray) || !unsafe { IsWindow(self.hwnd).as_bool() } {
+            let Ok(mut replacement) = Self::create(self.host) else {
+                self.docked = false;
+                self.hide();
+                return (true, fs_active);
+            };
+            replacement.desired_width_dip = self.desired_width_dip;
+            *self = replacement;
+        }
         self.docked = true;
 
-        // Suppress if taskbar is auto-hidden off-screen or a fullscreen app/game is running
         let tb_hidden = !unsafe { IsWindowVisible(shell_tray).as_bool() }
             || tb_rc.top >= mon_rc.bottom - 4
             || tb_rc.bottom <= mon_rc.top + 4;
@@ -255,13 +441,23 @@ impl TaskbarWidget {
         let dpi = window_dpi(shell_tray);
         let scale = dpi as f32 / 96.0;
         let w_px = (self.desired_width_dip * scale).round() as i32;
-        let tb_h = (tb_rc.bottom - tb_rc.top).max(24);
-        let pad_v = (8.0 * scale).round() as i32;
-        let h_px = (tb_h - pad_v).clamp(24, tb_h);
+        let tb_h = (tb_rc.bottom - tb_rc.top).max(16);
+        let pad_v = if tb_h <= (36.0 * scale).round() as i32 {
+            (2.0 * scale).round() as i32
+        } else {
+            (8.0 * scale).round() as i32
+        };
+        let h_px = (tb_h - pad_v).clamp(16, tb_h);
         let gap_px = (WIDGET_GAP_DIP * scale).round() as i32;
 
-        // Place immediately to the left of the system tray chevron (`^` / TrayNotifyWnd)
-        let mut x = notify_rc.left - w_px - gap_px;
+        let mut right_anchor = notify_rc.left;
+        if let Some(sibling_left) =
+            find_leftmost_sibling_widget_left(self.hwnd, flyout_hwnd, tb_rc, notify_rc)
+        {
+            right_anchor = right_anchor.min(sibling_left);
+        }
+
+        let mut x = right_anchor - w_px - gap_px;
         let min_x = tb_rc.left + (4.0 * scale).round() as i32;
         if x < min_x {
             x = min_x;
@@ -281,27 +477,30 @@ impl TaskbarWidget {
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND_TOPMOST,
-                    x,
-                    y,
+                    if self.parent.is_some() {
+                        HWND_TOP
+                    } else {
+                        insertion_point(self.hwnd, shell_tray)
+                    },
+                    if self.parent.is_some() {
+                        x - window_rc.left
+                    } else {
+                        x
+                    },
+                    if self.parent.is_some() {
+                        y - window_rc.top
+                    } else {
+                        y
+                    },
                     w_px,
                     h_px,
                     SWP_NOACTIVATE,
                 );
             }
             self.last_rect = Some(target_rc);
-        } else if !is_above_window(self.hwnd, shell_tray) {
-            unsafe {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
+            self.last_render_key = None;
+        } else if self.parent.is_none() {
+            self.ensure_above(shell_tray);
         }
 
         if was_hidden {
@@ -312,6 +511,74 @@ impl TaskbarWidget {
         }
 
         (was_hidden || rect_changed, fs_active)
+    }
+
+    // Explorer raises the taskbar again ~60 ms after Show Desktop. WM_TIMER
+    // can miss an entire compositor frame. Sleep between short checks and
+    // only wake the UI thread when the relative order actually changes.
+    pub fn watch_shell_order(&self, host: HWND, message: u32) -> std::sync::mpsc::SyncSender<()> {
+        use std::sync::mpsc::{TryRecvError, sync_channel};
+        use std::time::{Duration, Instant};
+        let (tx, rx) = sync_channel(1);
+        if self.parent.is_some() {
+            return tx;
+        }
+        let widget = self.hwnd.0 as usize;
+        let host = host.0 as usize;
+        std::thread::spawn(move || {
+            let widget = HWND(widget as _);
+            while rx.recv().is_ok() {
+                let Ok(tray) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }) else {
+                    continue;
+                };
+                let mut end = Instant::now() + Duration::from_millis(220);
+                let mut displaced = false;
+                while Instant::now() < end {
+                    match rx.try_recv() {
+                        Ok(()) => end = Instant::now() + Duration::from_millis(220),
+                        Err(TryRecvError::Disconnected) => return,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    if !unsafe { IsWindowVisible(widget).as_bool() } {
+                        break;
+                    }
+                    let below = !is_above_window(widget, tray);
+                    if below && !displaced {
+                        unsafe {
+                            let _ = PostMessageW(HWND(host as _), message, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                    displaced = below;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        tx
+    }
+
+    pub fn recheck_taskbar_order(&self) {
+        if self.visible
+            && self.parent.is_none()
+            && let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
+        {
+            self.ensure_above(tray);
+        }
+    }
+
+    fn ensure_above(&self, tray: HWND) {
+        if !is_above_window(self.hwnd, tray) {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    insertion_point(self.hwnd, tray),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub fn update_target_width(&mut self, state: &TelemetryState, cfg: &AppConfig) -> bool {
@@ -372,88 +639,84 @@ impl TaskbarWidget {
         let width_px = (rc.right - rc.left).max(1);
         let height_px = (rc.bottom - rc.top).max(1);
         let dpi = window_dpi(self.hwnd);
+        let hovered = self.hovered.load(Ordering::Relaxed);
+        let key = WidgetRenderKey::capture(
+            width_px,
+            height_px,
+            dpi,
+            hovered,
+            flyout_open,
+            theme,
+            cfg,
+            state,
+        );
+        if self.last_render_key.as_ref() == Some(&key) {
+            return;
+        }
+
         let scale = dpi as f32 / 96.0;
         let w_dip = width_px as f32 / scale;
         let h_dip = height_px as f32 / scale;
 
+        let Some(surface) = (unsafe { LayeredSurface::create(width_px, height_px) }) else {
+            return;
+        };
+
         unsafe {
-            let screen_dc = GetDC(None);
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_invalid() {
-                ReleaseDC(None, screen_dc);
-                return;
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width_px,
-                    biHeight: -height_px, // top-down 32-bit DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let Ok(dib) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            else {
-                let _ = DeleteDC(mem_dc);
-                ReleaseDC(None, screen_dc);
-                return;
-            };
-            let old_bmp = SelectObject(mem_dc, dib);
-
             let bind_rc = RECT {
                 left: 0,
                 top: 0,
                 right: width_px,
                 bottom: height_px,
             };
-            if self.dc_rt.BindDC(mem_dc, &bind_rc).is_ok() {
-                self.dc_rt.SetDpi(dpi as f32, dpi as f32);
-                self.dc_rt.BeginDraw();
-                let clear = rgba(0.0, 0.0, 0.0, 0.0);
-                self.dc_rt.Clear(Some(&clear));
-
-                self.draw_contents(w_dip, h_dip, state, cfg, theme, flyout_open);
-
-                let _ = self.dc_rt.EndDraw(None, None);
-
-                let dst_pt = POINT {
-                    x: rc.left,
-                    y: rc.top,
-                };
-                let sz = SIZE {
-                    cx: width_px,
-                    cy: height_px,
-                };
-                let src_pt = POINT { x: 0, y: 0 };
-                let blend = BLENDFUNCTION {
-                    BlendOp: AC_SRC_OVER as u8,
-                    BlendFlags: 0,
-                    SourceConstantAlpha: 255,
-                    AlphaFormat: AC_SRC_ALPHA as u8,
-                };
-                let _ = UpdateLayeredWindow(
-                    self.hwnd,
-                    screen_dc,
-                    Some(&dst_pt),
-                    Some(&sz),
-                    mem_dc,
-                    Some(&src_pt),
-                    COLORREF(0),
-                    Some(&blend),
-                    ULW_ALPHA,
-                );
+            if self.dc_rt.BindDC(surface.mem_dc, &bind_rc).is_err() {
+                self.last_render_key = None;
+                return;
             }
+            self.dc_rt.SetDpi(dpi as f32, dpi as f32);
+            self.dc_rt.BeginDraw();
+            let clear = rgba(0.0, 0.0, 0.0, 0.0);
+            self.dc_rt.Clear(Some(&clear));
 
-            let _ = SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(dib);
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(None, screen_dc);
+            self.draw_contents(w_dip, h_dip, state, cfg, theme, flyout_open);
+
+            if self.dc_rt.EndDraw(None, None).is_err() {
+                self.last_render_key = None;
+                return;
+            }
+            self.last_render_key = Some(key);
+
+            let dst_pt = POINT {
+                x: rc.left,
+                y: rc.top,
+            };
+            let sz = SIZE {
+                cx: width_px,
+                cy: height_px,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = UpdateLayeredWindow(
+                self.hwnd,
+                surface.screen_dc,
+                // SetWindowPos already positioned the child in taskbar coordinates.
+                if self.parent.is_some() {
+                    None
+                } else {
+                    Some(&dst_pt)
+                },
+                Some(&sz),
+                surface.mem_dc,
+                Some(&src_pt),
+                COLORREF(0),
+                Some(&blend),
+                ULW_ALPHA,
+            );
         }
     }
 
@@ -830,6 +1093,9 @@ unsafe extern "system" fn widget_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WidgetProcState };
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
 
     if !ptr.is_null() {
         let st = unsafe { &mut *ptr };
@@ -895,15 +1161,38 @@ unsafe extern "system" fn widget_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
+// Explorer creates TrayNotifyWnd before assigning its final bounds. During that
+// interval docking against its left edge would flash the widget at x = 4.
+fn tray_bounds_ready(bar: RECT, tray: RECT) -> bool {
+    tray.left > bar.left
+        && tray.left < bar.right
+        && tray.right > tray.left
+        && tray.bottom > tray.top
+        && tray.top < bar.bottom
+        && tray.bottom > bar.top
+}
+
+#[derive(Clone, Copy)]
+struct TaskbarLocation {
+    hwnd: HWND,
+    notify: RECT,
+    window: RECT,
+    visible: RECT,
+    monitor: RECT,
+}
+
+fn locate_taskbar() -> Option<TaskbarLocation> {
     unsafe {
         let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
         let notify = FindWindowExW(shell_tray, None, w!("TrayNotifyWnd"), PCWSTR::null()).ok()?;
 
-        let mut tb_rc = RECT::default();
+        let mut window_rc = RECT::default();
         let mut notify_rc = RECT::default();
-        GetWindowRect(shell_tray, &mut tb_rc).ok()?;
+        GetWindowRect(shell_tray, &mut window_rc).ok()?;
         GetWindowRect(notify, &mut notify_rc).ok()?;
+        if !tray_bounds_ready(window_rc, notify_rc) {
+            return None;
+        }
 
         let mon = MonitorFromWindow(shell_tray, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -914,7 +1203,221 @@ fn locate_taskbar() -> Option<(HWND, RECT, RECT, RECT)> {
             return None;
         }
 
-        Some((shell_tray, notify_rc, tb_rc, mi.rcMonitor))
+        Some(TaskbarLocation {
+            hwnd: shell_tray,
+            notify: notify_rc,
+            window: window_rc,
+            visible: visible_taskbar_rect(shell_tray, window_rc, mi.rcMonitor),
+            monitor: mi.rcMonitor,
+        })
+    }
+}
+
+fn visible_taskbar_rect(shell_tray: HWND, window_rc: RECT, mon_rc: RECT) -> RECT {
+    let Some(frame) = taskbar_frame_rect(shell_tray) else {
+        return window_rc;
+    };
+    clip_visible_taskbar_rect(window_rc, frame, mon_rc).unwrap_or(window_rc)
+}
+
+fn clip_visible_taskbar_rect(window_rc: RECT, frame: RECT, mon_rc: RECT) -> Option<RECT> {
+    let clipped = RECT {
+        left: frame.left.max(window_rc.left).max(mon_rc.left),
+        top: frame.top.max(window_rc.top).max(mon_rc.top),
+        right: frame.right.min(window_rc.right).min(mon_rc.right),
+        bottom: frame.bottom.min(window_rc.bottom).min(mon_rc.bottom),
+    };
+    let width = clipped.right - clipped.left;
+    let height = clipped.bottom - clipped.top;
+    if width >= 80 && height >= 16 {
+        Some(clipped)
+    } else {
+        None
+    }
+}
+
+struct FrameCache {
+    tray: isize,
+    rect: Option<RECT>,
+    queried_at: Instant,
+}
+
+fn frame_cache() -> &'static Mutex<FrameCache> {
+    static CACHE: OnceLock<Mutex<FrameCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(FrameCache {
+            tray: 0,
+            rect: None,
+            queried_at: Instant::now() - Duration::from_secs(10),
+        })
+    })
+}
+
+fn query_taskbar_frame_rect(shell_tray: HWND) -> Option<RECT> {
+    unsafe {
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let root = automation.ElementFromHandle(shell_tray).ok()?;
+        let condition = automation
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from("TaskbarFrame"))
+            .ok()?;
+        let frame = root.FindFirst(TreeScope_Descendants, &condition).ok()?;
+        let rc = frame.CurrentBoundingRectangle().ok()?;
+        (rc.right > rc.left && rc.bottom > rc.top).then_some(rc)
+    }
+}
+
+fn taskbar_frame_rect(shell_tray: HWND) -> Option<RECT> {
+    let tray = shell_tray.0 as isize;
+    if let Ok(cache) = frame_cache().lock()
+        && cache.tray == tray
+        && cache.queried_at.elapsed() < Duration::from_secs(2)
+    {
+        return cache.rect;
+    }
+
+    static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    if IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return frame_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| (cache.tray == tray).then_some(cache.rect).flatten());
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+        }
+        let rect = query_taskbar_frame_rect(HWND(tray as _));
+        if let Ok(mut cache) = frame_cache().lock() {
+            cache.tray = tray;
+            cache.rect = rect;
+            cache.queried_at = Instant::now();
+        }
+        IN_FLIGHT.store(false, Ordering::SeqCst);
+        let _ = tx.send(rect);
+        unsafe {
+            windows::Win32::System::Com::CoUninitialize();
+        }
+    });
+
+    match rx.recv_timeout(Duration::from_millis(80)) {
+        Ok(rect) => rect,
+        Err(_) => frame_cache()
+            .lock()
+            .ok()
+            .and_then(|cache| (cache.tray == tray).then_some(cache.rect).flatten()),
+    }
+}
+
+fn find_widget_hwnd(class_name: PCWSTR, shell_tray: HWND) -> Option<HWND> {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(class_name, PCWSTR::null())
+            && !hwnd.0.is_null()
+        {
+            return Some(hwnd);
+        }
+        FindWindowExW(shell_tray, None, class_name, PCWSTR::null())
+            .ok()
+            .filter(|hwnd| !hwnd.0.is_null())
+    }
+}
+
+struct SiblingScanCtx {
+    own_windows: [HWND; 2],
+    tb_rc: RECT,
+    notify_left: i32,
+    tb_mid_x: i32,
+    leftmost_left: Option<i32>,
+}
+
+fn find_leftmost_sibling_widget_left(
+    widget: HWND,
+    flyout: HWND,
+    tb_rc: RECT,
+    notify_rc: RECT,
+) -> Option<i32> {
+    let mut ctx = SiblingScanCtx {
+        own_windows: [widget, flyout],
+        tb_rc,
+        notify_left: notify_rc.left,
+        tb_mid_x: tb_rc.left + (tb_rc.right - tb_rc.left) / 2,
+        leftmost_left: None,
+    };
+
+    unsafe {
+        let shell_tray = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).unwrap_or_default();
+        if let Some(ap_hwnd) = find_widget_hwnd(w!("AirPodsTaskbarWidgetClass"), shell_tray)
+            && IsWindowVisible(ap_hwnd).as_bool()
+        {
+            let mut rc = RECT::default();
+            if GetWindowRect(ap_hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, &ctx) {
+                ctx.leftmost_left = Some(rc.left);
+            }
+        }
+
+        let _ = EnumWindows(
+            Some(enum_sibling_widgets_proc),
+            LPARAM(&mut ctx as *mut SiblingScanCtx as isize),
+        );
+    }
+
+    ctx.leftmost_left
+}
+
+fn is_sibling_taskbar_rect(rc: &RECT, ctx: &SiblingScanCtx) -> bool {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    let tb_h = (ctx.tb_rc.bottom - ctx.tb_rc.top).max(24);
+
+    (28..=260).contains(&w)
+        && (18..=tb_h + 6).contains(&h)
+        && rc.top >= ctx.tb_rc.top - 4
+        && rc.bottom <= ctx.tb_rc.bottom + 4
+        && rc.left >= ctx.tb_mid_x
+        && rc.right <= ctx.notify_left + 8
+}
+
+unsafe extern "system" fn enum_sibling_widgets_proc(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
+    let ctx = unsafe { &mut *(lparam.0 as *mut SiblingScanCtx) };
+    if ctx.own_windows.contains(&hwnd) {
+        return windows::Win32::Foundation::BOOL(1);
+    }
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_overlay_widget = (ex & WS_EX_TOOLWINDOW.0) != 0
+            && (ex & WS_EX_TOPMOST.0) != 0
+            && (ex & WS_EX_LAYERED.0) != 0;
+        if !is_overlay_widget {
+            return windows::Win32::Foundation::BOOL(1);
+        }
+
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc).is_ok() && is_sibling_taskbar_rect(&rc, ctx) {
+            ctx.leftmost_left = Some(match ctx.leftmost_left {
+                Some(prev) => prev.min(rc.left),
+                None => rc.left,
+            });
+        }
+    }
+    windows::Win32::Foundation::BOOL(1)
+}
+
+fn insertion_point(widget: HWND, tray: HWND) -> HWND {
+    unsafe {
+        GetWindow(tray, GW_HWNDPREV)
+            .ok()
+            .filter(|&w| {
+                w != widget && GetWindowLongPtrW(w, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0
+            })
+            .unwrap_or(HWND_TOPMOST)
     }
 }
 
@@ -956,7 +1459,13 @@ fn is_fullscreen_active(widget_hwnd: HWND, flyout_hwnd: HWND, tb_mon: RECT) -> b
             let name = String::from_utf16_lossy(&cls[..len as usize]);
             if matches!(
                 name.as_str(),
-                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+                "Shell_TrayWnd"
+                    | "Shell_SecondaryTrayWnd"
+                    | "Progman"
+                    | "WorkerW"
+                    | "TopLevelWindowForOverflowXamlIsland"
+                    | "NotifyIconOverflowWindow"
+                    | "XamlExplorerHostIslandWindow"
             ) {
                 return false;
             }
@@ -1047,5 +1556,67 @@ mod tests {
         assert_eq!(format_compact_bps(12_400_000.0), "12.4M");
         assert_eq!(format_compact_bps(350_000_000.0), "350M");
         assert_eq!(format_compact_bps(1_500_000_000.0), "1.5G");
+    }
+
+    #[test]
+    fn explorer_restart_waits_for_notification_area_layout() {
+        let bar = RECT {
+            left: 0,
+            top: 1392,
+            right: 2560,
+            bottom: 1440,
+        };
+        let tray = RECT { left: 2270, ..bar };
+        assert!(!tray_bounds_ready(bar, RECT::default()));
+        assert!(!tray_bounds_ready(bar, bar));
+        assert!(!tray_bounds_ready(bar, RECT { left: 2560, ..bar }));
+        assert!(!tray_bounds_ready(
+            bar,
+            RECT {
+                top: 0,
+                bottom: 48,
+                ..tray
+            }
+        ));
+        assert!(tray_bounds_ready(bar, tray));
+        let secondary = RECT {
+            left: -2560,
+            right: 0,
+            ..bar
+        };
+        assert!(tray_bounds_ready(
+            secondary,
+            RECT {
+                left: -300,
+                ..secondary
+            }
+        ));
+    }
+
+    #[test]
+    fn collapsed_tablet_taskbar_uses_visible_frame_inside_stale_window() {
+        let window = RECT {
+            left: 0,
+            top: 1344,
+            right: 2560,
+            bottom: 1440,
+        };
+        let frame = RECT {
+            left: 0,
+            top: 1400,
+            right: 2560,
+            bottom: 1440,
+        };
+        let monitor = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let visible = clip_visible_taskbar_rect(window, frame, monitor).expect("visible frame");
+        assert_eq!(visible.top, 1400);
+        assert_eq!(visible.bottom, 1440);
+        assert_eq!(visible.bottom - visible.top, 40);
+        assert!(clip_visible_taskbar_rect(window, RECT::default(), monitor).is_none());
     }
 }

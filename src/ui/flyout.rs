@@ -16,7 +16,7 @@ use crate::ui::{
     IDM_LANG_RU, IDM_LANG_ZH, IDM_OPEN, IDM_SHOW_TRAY_ICON, IDM_TASKBAR_WIDGET, IDM_TRAY_PING,
     IDM_TRAY_RSSI, IDM_TRAY_SIGNAL, IDM_WIDGET_COMPACT, IDM_WIDGET_MINIMAL, IDM_WIDGET_SPARKLINE,
     WM_TELEMETRY_UPDATED, WM_TRAY_ICON, WM_WIDGET_CLICK, WM_WIDGET_RCLICK, Win11Theme,
-    compute_flyout_rect, copy_text_to_clipboard, open_uri, window_dpi,
+    compute_flyout_rect, copy_text_to_clipboard, monitor_dpi_for_anchor, open_uri, window_dpi,
 };
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_HAND, IMAGE_ICON, IsWindowVisible, KillTimer, LR_DEFAULTSIZE, LoadCursorW,
     LoadImageW, MSG, PostMessageW,
     PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SetCursor, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE,
     WM_ACTIVATE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED,
     WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCCALCSIZE,
@@ -50,6 +50,36 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 const TIMER_TASKBAR_SYNC: usize = 1;
+const WM_FOREGROUND_SYNC: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 8;
+const WM_RECHECK_ORDER: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 9;
+
+thread_local! {
+    static TRAY_HOST: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+unsafe extern "system" fn foreground_changed(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
+    _: u32,
+    foreground: HWND,
+    _: i32,
+    _: i32,
+    _: u32,
+    _: u32,
+) {
+    let host = TRAY_HOST.get();
+    if !host.0.is_null() {
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(foreground, &mut class) as usize;
+            let shell = matches!(
+                String::from_utf16_lossy(&class[..n]).as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
+            );
+            let _ = PostMessageW(host, WM_FOREGROUND_SYNC, WPARAM(shell as usize), LPARAM(0));
+        }
+    }
+}
 
 struct AppHost {
     hwnd: HWND,
@@ -66,6 +96,7 @@ struct AppHost {
     last_fullscreen_at: Option<Instant>,
     auto_gaming_active: bool,
     auto_gaming_holdoff: bool,
+    desktop_watch: std::sync::mpsc::SyncSender<()>,
 }
 
 impl AppHost {
@@ -126,17 +157,16 @@ impl AppHost {
         self.theme = Win11Theme::detect();
         self.apply_dwm();
 
-        let dpi = window_dpi(self.hwnd);
-        let scale = dpi as f32 / 96.0;
-        let width_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
-        let height_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
-        let margin_px = (12.0 * scale).round() as i32;
-
         let anchor = if self.config.taskbar_widget {
             self.widget.rect().or_else(|| self.tray.icon_rect())
         } else {
             self.tray.icon_rect()
         };
+        let dpi = monitor_dpi_for_anchor(anchor, self.hwnd);
+        let scale = dpi as f32 / 96.0;
+        let width_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
+        let height_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
+        let margin_px = (12.0 * scale).round() as i32;
         let (x, y) = compute_flyout_rect(anchor, self.hwnd, width_px, height_px, margin_px);
 
         unsafe {
@@ -556,6 +586,7 @@ pub fn run_app() -> windows::core::Result<()> {
     let engine = TelemetryEngine::start(config.clone(), notify_ui);
     let tray = TrayController::new(hwnd);
     let widget = TaskbarWidget::create(hwnd)?;
+    let desktop_watch = widget.watch_shell_order(hwnd, WM_RECHECK_ORDER);
 
     let mut host = Box::new(AppHost {
         hwnd,
@@ -572,6 +603,7 @@ pub fn run_app() -> windows::core::Result<()> {
         last_fullscreen_at: None,
         auto_gaming_active: false,
         auto_gaming_holdoff: false,
+        desktop_watch,
     });
 
     host.apply_dwm();
@@ -586,9 +618,25 @@ pub fn run_app() -> windows::core::Result<()> {
     // Standard Win32 message loop (0% idle CPU while blocked in GetMessageW!)
     let mut msg = MSG::default();
     unsafe {
+        use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+        use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT};
+        TRAY_HOST.with(|host| host.set(hwnd));
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
         while GetMessageW(&mut msg, None, 0, 0).into() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        TRAY_HOST.with(|host| host.set(HWND::default()));
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
         }
 
         // Clean teardown: restores Gaming Mode background scan & removes tray icon
@@ -632,6 +680,17 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_ERASEBKGND => {
                 return LRESULT(1);
+            }
+            WM_RECHECK_ORDER => {
+                host.widget.recheck_taskbar_order();
+                return LRESULT(0);
+            }
+            WM_FOREGROUND_SYNC => {
+                if wparam.0 != 0 && host.config.taskbar_widget {
+                    let _ = host.desktop_watch.try_send(());
+                }
+                host.sync_tray_and_widget();
+                return LRESULT(0);
             }
             WM_TIMER => {
                 if wparam.0 == TIMER_TASKBAR_SYNC {
@@ -789,20 +848,22 @@ unsafe extern "system" fn wnd_proc(
             }
             WM_DPICHANGED => {
                 host.renderer.discard_target();
-                let dpi = (wparam.0 & 0xFFFF) as u32;
-                let scale = dpi as f32 / 96.0;
-                let w_px = (FLYOUT_WIDTH_DIP * scale).round() as i32;
-                let h_px = (FLYOUT_HEIGHT_DIP * scale).round() as i32;
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        0,
-                        0,
-                        w_px,
-                        h_px,
-                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+                if lparam.0 != 0 {
+                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if host.is_visible() {
+                    host.show_flyout();
                 }
                 host.sync_tray_and_widget();
                 host.repaint();
