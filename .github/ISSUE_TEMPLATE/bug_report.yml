@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a crash, wrong telemetry, or UI issue in AirPulse
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: env
+    attributes:
+      label: AirPulse version, Windows build, and Wi-Fi adapter
+      placeholder: e.g. v0.3.0 on Windows 11 24H2, Qualcomm FastConnect 7800
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and steps to reproduce. Do not paste real SSIDs, BSSIDs, or public IPs.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Sanitized debug report
+      description: Optional. Use About → Copy Debug Report (Safe). It strips SSID, BSSID, and local IPs.
+      render: text

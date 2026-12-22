@@ -1,0 +1,26 @@
+# AirPulse
+
+> Ultra-lightweight native Windows 11 Wi-Fi 7, RSSI, jitter, and lag-cause monitor written in pure Rust.
+
+AirPulse docks a taskbar widget left of the system tray chevron and opens a Windows 11 Acrylic flyout. It uses Win32, Direct2D, `wlanapi`, ICMP, and WLAN-AutoConfig events. There is no Electron, WebView2, or `explorer.exe` injection.
+
+## Quick Links
+- Repository: https://github.com/Gumko/airpulse
+- Latest Release: https://github.com/Gumko/airpulse/releases/latest
+- English README: https://github.com/Gumko/airpulse/blob/main/README.md
+- Russian README: https://github.com/Gumko/airpulse/blob/main/README.ru.md
+- Chinese README: https://github.com/Gumko/airpulse/blob/main/README.zh-CN.md
+- Security Policy: https://github.com/Gumko/airpulse/blob/main/SECURITY.md
+
+## Architecture
+- `src/telemetry/wifi.rs`: Wi-Fi 7 MLO, RSSI, PHY, Gaming Mode background-scan control
+- `src/telemetry/rf.rs`: TX Retry %, FCS, passive BSS cache, CCI/ACI
+- `src/telemetry/ping.rs`: 3-hop Mini-MTR and RFC 3550 jitter
+- `src/telemetry/events.rs`: WLAN-AutoConfig lag-cause detector
+- `src/telemetry/audit.rs`: adapter audit and `Ndi\params` inspector
+- `src/ui/`: taskbar widget, tray icon, Acrylic flyout
+
+## Key Constraints
+- Target OS: Windows 10 1903+ / Windows 11, x64
+- Windows 11 24H2+ needs Location permission for SSID/BSSID and neighbor BSS data
+- Tests: `cargo test --locked`

@@ -1,0 +1,53 @@
+name: Build & Release (Windows)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\airpulse.exe dist\airpulse-windows-x86_64.exe
+          $hash = (Get-FileHash -Path dist\airpulse-windows-x86_64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  airpulse-windows-x86_64.exe" | Set-Content -Path dist\SHA256SUMS.txt -Encoding Ascii
+          Compress-Archive -Path dist\airpulse-windows-x86_64.exe, LICENSE, README.md, README.ru.md, README.zh-CN.md -DestinationPath dist\airpulse-windows-x64.zip -Force
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: airpulse-windows-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/airpulse-windows-x86_64.exe
+            dist/airpulse-windows-x64.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

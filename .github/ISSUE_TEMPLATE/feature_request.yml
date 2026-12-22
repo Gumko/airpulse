@@ -1,0 +1,17 @@
+name: Feature Request
+description: Suggest a telemetry metric, UI improvement, or diagnostic check
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature summary
+      description: Describe the Wi-Fi metric, lag-cause check, or UI change you would like added.
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Link to Microsoft docs, WLAN event IDs, or related issues if available.

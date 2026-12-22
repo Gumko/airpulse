@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="22" fill="#121d31"/>
+  <!-- Top half (#ffffff): Smooth crisp Wi-Fi signal arcs -->
+  <path d="M24 44 C44 22 84 22 104 44" stroke="#ffffff" stroke-width="9.5" stroke-linecap="round"/>
+  <path d="M39 58 C52 44 76 44 89 58" stroke="#ffffff" stroke-width="9.5" stroke-linecap="round"/>
+  <!-- Center signal node + Bottom half (#1fa8ef): Crisp latency pulse wave -->
+  <circle cx="64" cy="65" r="6" fill="#1fa8ef"/>
+  <path d="M22 87 H42 L51 73 L63 104 L75 78 L84 87 H106" stroke="#1fa8ef" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
